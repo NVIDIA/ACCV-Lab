@@ -1,0 +1,348 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Auto Labeling &mdash; ACCV-Lab 0.2.0.post1.dev96+g134535a3d documentation</title>
+      <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../../_static/graphviz.css?v=4ae1632d" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/custom.css?v=67af6fa6" />
+
+  
+      <script src="../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../_static/documentation_options.js?v=6b7d367e"></script>
+      <script src="../../_static/doctools.js?v=9bcbadda"></script>
+      <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+    <link rel="next" title="Batching Helpers Demo" href="../streampetr/batching_helpers/index.html" />
+    <link rel="prev" title="Demos" href="../demos.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../index.html" class="icon icon-home">
+            ACCV-Lab
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">General Info</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../project_overview/README.html">ACCV-Lab Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../guides_index.html">Guides</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Contained Packages</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../contained_package_docs_mirror/on_demand_video_decoder/docs/index.html">On Demand Video Decoder</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../contained_package_docs_mirror/batching_helpers/docs/index.html">Batching Helpers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../contained_package_docs_mirror/multi_tensor_copier/docs/index.html">Multi-Tensor Copier</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../contained_package_docs_mirror/dali_pipeline_framework/docs/index.html">DALI Pipeline Framework</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../contained_package_docs_mirror/lane_helpers/docs/index.html">Lane Helpers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../contained_package_docs_mirror/draw_heatmap/docs/index.html">Draw Heatmap</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../contained_package_docs_mirror/optim_test_tools/docs/index.html">Optimization Testing Tools</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Contained Demos</span></p>
+<ul class="current">
+<li class="toctree-l1 current"><a class="reference internal" href="../demos.html">Demos</a><ul class="current">
+<li class="toctree-l2 current"><a class="current reference internal" href="#">Auto Labeling</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#environment-and-weights">Environment and Weights</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#inference">Inference</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#performance">Performance</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#measurement-setup">Measurement Setup</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#cpu-jpeg-versus-accv-lab-by-batch-size">CPU JPEG versus ACCV-Lab by Batch Size</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#ablations-at-the-best-measured-batch-size">Ablations at the Best Measured Batch Size</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="#visualization-and-tests">Visualization and Tests</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="../demos.html#streampetr">StreamPETR</a></li>
+</ul>
+</li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">References</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../release_notes_page.html">Release Notes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../third_party_licenses.html">Third-Party Licenses</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../index.html">ACCV-Lab</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../demos.html">Demos</a></li>
+      <li class="breadcrumb-item active">Auto Labeling</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../../_sources/demo_docs/auto_labeling/index.rst.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="auto-labeling">
+<h1>Auto Labeling<a class="headerlink" href="#auto-labeling" title="Link to this heading"></a></h1>
+<p>This demo demonstrates how to use ACCV-Lab to accelerate an auto-labeling
+pipeline, with a concrete example based on
+<a class="reference external" href="https://arxiv.org/abs/2303.11926">StreamPETR</a>.</p>
+<p>The example processes calibrated six-camera driving videos and exports object
+classes, 3D boxes, velocities and confidence scores as JSON in the LiDAR
+coordinate frame. With a trained checkpoint, these predictions provide initial
+annotations for review, correction and perception dataset preparation.</p>
+<section id="environment-and-weights">
+<h2>Environment and Weights<a class="headerlink" href="#environment-and-weights" title="Link to this heading"></a></h2>
+<p>Use the <a class="reference internal" href="../streampetr/docker_setup.html"><span class="doc">StreamPETR environment</span></a>
+with its patched MMCV/MMDetection3D dependencies. Install ACCV-Lab’s
+<code class="docutils literal notranslate"><span class="pre">on_demand_video_decoder</span></code>, <code class="docutils literal notranslate"><span class="pre">optim_test_tools</span></code>, <code class="docutils literal notranslate"><span class="pre">batching_helpers</span></code> and
+<code class="docutils literal notranslate"><span class="pre">draw_heatmap</span></code> packages following the
+<a class="reference internal" href="../../guides/INSTALLATION_GUIDE.html"><span class="doc">installation guide</span></a>.</p>
+<p>For annotation, use a checkpoint you have trained with the selected model
+configuration. You may also consult the
+<a class="reference external" href="https://github.com/exiawsh/StreamPETR">official StreamPETR project</a>
+for checkpoints that match your requirements and configuration.</p>
+<p>Omitting <code class="docutils literal notranslate"><span class="pre">--checkpoint</span></code> uses standard random initialization with a fixed seed
+of 0 for performance testing. It does not download or load pretrained weights,
+and the untrained predictions are not meaningful annotations. Initialization
+runs once before inference; no checkpoint file needs to be generated or saved.</p>
+<p>The included config uses an R50 backbone with 300 learned queries, 128 propagated
+queries and 512 memory entries. To load your own checkpoint, add
+<code class="docutils literal notranslate"><span class="pre">--checkpoint</span> <span class="pre">/path/to/your_checkpoint.pth</span></code>. Loading is strict: incompatible
+or missing files fail rather than falling back to random initialization.
+Only load trusted checkpoints and pickles.</p>
+</section>
+<section id="inference">
+<h2>Inference<a class="headerlink" href="#inference" title="Link to this heading"></a></h2>
+<p>The input pickle contains <code class="docutils literal notranslate"><span class="pre">infos</span></code> with sample/scene tokens, timestamps in
+microseconds, ego/lidar poses and calibrated <code class="docutils literal notranslate"><span class="pre">cams</span></code>. Every camera entry needs
+<code class="docutils literal notranslate"><span class="pre">timestamp</span></code>, <code class="docutils literal notranslate"><span class="pre">data_path</span></code>, <code class="docutils literal notranslate"><span class="pre">video_path</span></code>, <code class="docutils literal notranslate"><span class="pre">video_frame_id</span></code>,
+<code class="docutils literal notranslate"><span class="pre">sensor2lidar_rotation</span></code>, <code class="docutils literal notranslate"><span class="pre">sensor2lidar_translation</span></code> and <code class="docutils literal notranslate"><span class="pre">cam_intrinsic</span></code>.
+Frames are ordered by <code class="docutils literal notranslate"><span class="pre">frame_idx</span></code>, or timestamp when that field is absent.
+Camera order must be consistent across samples. Relative video paths resolve
+against <code class="docutils literal notranslate"><span class="pre">--video-base-path</span></code> (by default <code class="docutils literal notranslate"><span class="pre">--data-root</span></code>); image filenames are
+retained for visualization.</p>
+<p>Each batch slot follows one scene in temporal order on one GPU. Memory resets
+between scene groups. Short scenes hold their last frame internally; finished
+and padding slots never produce duplicate labels. Results stream to a temporary
+JSON file, which replaces the output only after the run succeeds.</p>
+<p>From the repository root, run with random initialization for performance testing:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>demos.auto_labeling.inference<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--pkl-path<span class="w"> </span>/data/nuscenes-mini/stream_petr/nuscenes2d_video_temporal_infos_train.pkl<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--data-root<span class="w"> </span>/data/nuscenes-mini<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--video-base-path<span class="w"> </span>/data/nuscenes-mini/video_samples<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--batch-size<span class="w"> </span><span class="m">2</span><span class="w"> </span>--device<span class="w"> </span>cuda:0<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--output-dir<span class="w"> </span>demos/auto_labeling/outputs/inference
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">demos/auto_labeling/tools/run_inference.sh</span></code> accepts the same options
+from any working directory. <code class="docutils literal notranslate"><span class="pre">--num-samples</span> <span class="pre">N</span></code> limits the number of saved
+samples; <code class="docutils literal notranslate"><span class="pre">--score-threshold</span></code> defaults to 0.3. Normalization and image dimensions
+come from the model config. Read and decode failures terminate the run.</p>
+<p><code class="docutils literal notranslate"><span class="pre">detection_results.json</span></code> is an array of samples containing tokens, image
+filenames and detections. A detection contains <code class="docutils literal notranslate"><span class="pre">translation</span></code>, <code class="docutils literal notranslate"><span class="pre">size</span></code>
+(dx, dy, dz), <code class="docutils literal notranslate"><span class="pre">rotation_yaw</span></code> (radians), <code class="docutils literal notranslate"><span class="pre">velocity</span></code> (vx, vy), <code class="docutils literal notranslate"><span class="pre">score</span></code>,
+<code class="docutils literal notranslate"><span class="pre">label</span></code> and <code class="docutils literal notranslate"><span class="pre">label_name</span></code>. Coordinates use the LiDAR frame; translation is
+the box’s bottom center. Class names come from the model config.</p>
+</section>
+<section id="performance">
+<span id="auto-labeling-performance"></span><h2>Performance<a class="headerlink" href="#performance" title="Link to this heading"></a></h2>
+<p>These measurements compare parallel CPU JPEG decoding with the complete
+ACCV-Lab video input pipeline for auto-labeling.</p>
+<section id="measurement-setup">
+<h3>Measurement Setup<a class="headerlink" href="#measurement-setup" title="Link to this heading"></a></h3>
+<p>Input videos are <strong>HEVC (H.265) in MP4 containers, 1600 × 900 pixels per camera
+(width × height), 10 fps, GOP 30</strong>, with six camera streams per scene.
+The CPU baseline decodes corresponding JPEG views at the same resolution.</p>
+<p>Measurements use one NVIDIA H100 GPU, 32 allocated CPUs, and StreamPETR R50
+with standard random initialization (seed 0) in a SGLang container
+(PyTorch 2.8.0, CUDA 12.9). All variants use the same initialization and model
+configuration. A sample is one timestamp with six camera views. Batch size (BS)
+is the number of parallel scenes on that single GPU.</p>
+<p>All configurations process the same 1,024 samples: the first 16 frames of each of
+64 scene streams from nuScenes-mini ×8. Scene/sample IDs are unique, while the
+underlying image/video content is replicated. Each value is the median of three
+runs after a separate five-batch warmup, with the input file cache primed.
+Timing includes loading/decoding, preprocessing, model inference and transfer of
+predictions to CPU. Initialization, warmup, checksums and JSON writing are
+excluded. Throughput counts real samples and excludes padded or finished slots.</p>
+</section>
+<section id="cpu-jpeg-versus-accv-lab-by-batch-size">
+<h3>CPU JPEG versus ACCV-Lab by Batch Size<a class="headerlink" href="#cpu-jpeg-versus-accv-lab-by-batch-size" title="Link to this heading"></a></h3>
+<p>The CPU JPEG baseline uses parallel CPU decoding with up to min(BS × 6, 32)
+workers, followed by GPU preprocessing and GPU model inference. The complete
+ACCV-Lab path enables batched NVDEC decoding across camera streams, GPU
+preprocessing, GPU frame residency and asynchronous prefetch.</p>
+<figure class="align-default" id="id1">
+<a class="reference internal image-reference" href="../../_images/throughput_by_bs.svg"><img alt="CPU JPEG and ACCV-Lab throughput by batch size for six-camera 1600 × 900 HEVC input on one H100, with ACCV-Lab reaching 111.86 samples/s at BS=64." src="../../_images/throughput_by_bs.svg" style="width: 100%;" />
+</a>
+<figcaption>
+<p><span class="caption-text">Median throughput with minimum–maximum error bars over three runs.
+Green squares represent ACCV-Lab; blue circles represent parallel CPU JPEG.
+Both pipelines use the same GPU model inference and GPU preprocessing.
+Only fully occupied batches are plotted.</span><a class="headerlink" href="#id1" title="Link to this image"></a></p>
+</figcaption>
+</figure>
+<p>The highest measured throughput is <strong>111.86 samples/s at BS=64</strong>, versus
+<strong>87.40 samples/s</strong> for parallel CPU JPEG at the same BS
+(<strong>1.28×</strong>). This is the best value in the tested
+range of 1–64 parallel scene streams. Only fully occupied batches are plotted;
+partial-batch refinement results remain in the raw measurements.</p>
+</section>
+<section id="ablations-at-the-best-measured-batch-size">
+<h3>Ablations at the Best Measured Batch Size<a class="headerlink" href="#ablations-at-the-best-measured-batch-size" title="Link to this heading"></a></h3>
+<p>All controls use <strong>BS=64</strong>. Each row starts from the full ACCV-Lab path and applies
+the indicated change. Throughput is shown as median (minimum–maximum) over three
+runs; loss is 1 − variant throughput / full-path throughput. The final column
+reports full-path throughput divided by variant throughput.</p>
+<table class="docutils align-default" id="id2">
+<caption><span class="caption-text">ACCV-Lab pipeline ablations at BS=64</span><a class="headerlink" href="#id2" title="Link to this table"></a></caption>
+<colgroup>
+<col style="width: 30.0%" />
+<col style="width: 40.0%" />
+<col style="width: 15.0%" />
+<col style="width: 15.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Variant</p></th>
+<th class="head"><p>Throughput (samples/s)</p></th>
+<th class="head"><p>Loss</p></th>
+<th class="head"><p>Full / variant</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>ACCV-Lab (full)</p></td>
+<td><p>112.65 (111.64–112.81)</p></td>
+<td><p>0.0%</p></td>
+<td><p>1.00×</p></td>
+</tr>
+<tr class="row-odd"><td><p>No prefetch</p></td>
+<td><p>97.87 (97.41–97.88)</p></td>
+<td><p>13.1%</p></td>
+<td><p>1.15×</p></td>
+</tr>
+<tr class="row-even"><td><p>Serial decode</p></td>
+<td><p>38.55 (38.13–38.68)</p></td>
+<td><p>65.8%</p></td>
+<td><p>2.92×</p></td>
+</tr>
+<tr class="row-odd"><td><p>Host round trip</p></td>
+<td><p>33.48 (33.42–33.84)</p></td>
+<td><p>70.3%</p></td>
+<td><p>3.36×</p></td>
+</tr>
+<tr class="row-even"><td><p>CPU preprocessing</p></td>
+<td><p>8.71 (8.00–8.81)</p></td>
+<td><p>92.3%</p></td>
+<td><p>12.94×</p></td>
+</tr>
+<tr class="row-odd"><td><p>CPU video decode</p></td>
+<td><p>30.89 (30.67–31.17)</p></td>
+<td><p>72.6%</p></td>
+<td><p>3.65×</p></td>
+</tr>
+<tr class="row-even"><td><p>CPU JPEG</p></td>
+<td><p>87.63 (87.56–87.69)</p></td>
+<td><p>22.2%</p></td>
+<td><p>1.29×</p></td>
+</tr>
+</tbody>
+</table>
+<p>The controls are defined as follows:</p>
+<ul class="simple">
+<li><p><strong>No prefetch:</strong> disable asynchronous next-batch decoding.</p></li>
+<li><p><strong>Serial decode:</strong> submit frames one at a time, retaining cache capacity for
+BS × 6 videos and background prefetch.</p></li>
+<li><p><strong>Host round trip:</strong> copy decoded frames GPU → CPU → GPU before GPU preprocessing.</p></li>
+<li><p><strong>CPU preprocessing:</strong> perform preprocessing on the CPU, including the necessary
+host transfers.</p></li>
+<li><p><strong>CPU video decode:</strong> use parallel CPU video decoding; color conversion and
+frame upload also change.</p></li>
+<li><p><strong>CPU JPEG:</strong> use the parallel JPEG baseline described above.</p></li>
+</ul>
+<p>The full path is measured again in interleaved ablation runs, giving a slightly
+different median from the BS sweep. Effects interact and should not be added.</p>
+<p>The full path, prefetch-disabled, serial-submission and forced-roundtrip runs
+produce identical prediction checksums. JPEG/video encoding and CPU/GPU
+preprocessing can change predictions in the other controls. These measurements
+assess pipeline throughput; annotation quality needs separate evaluation.
+Experimental controls are kept in local patches, outside the production CLI.</p>
+</section>
+</section>
+<section id="visualization-and-tests">
+<h2>Visualization and Tests<a class="headerlink" href="#visualization-and-tests" title="Link to this heading"></a></h2>
+<p>Visualization uses the original camera JPEGs referenced in the pickle:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>demos.auto_labeling.visualize_results<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--json-path<span class="w"> </span>demos/auto_labeling/outputs/inference/detection_results.json<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--pkl-path<span class="w"> </span>/data/nuscenes-mini/stream_petr/nuscenes2d_video_temporal_infos_train.pkl<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--data-root<span class="w"> </span>/data/nuscenes-mini<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--output-dir<span class="w"> </span>demos/auto_labeling/outputs/visualizations<span class="w"> </span>--num-samples<span class="w"> </span><span class="m">4</span>
+
+bash<span class="w"> </span>demos/auto_labeling/tools/run_tests.sh<span class="w"> </span>-q
+</pre></div>
+</div>
+<p>Sampler and JSON tests need pytest and NumPy. Tensor, decoder-boundary and shared
+model tests additionally require PyTorch and the demo dependencies. Checkpoints
+and generated outputs are ignored by Git.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="../demos.html" class="btn btn-neutral float-left" title="Demos" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../streampetr/batching_helpers/index.html" class="btn btn-neutral float-right" title="Batching Helpers Demo" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, NVIDIA Corporation.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

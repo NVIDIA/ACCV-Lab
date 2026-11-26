@@ -21,12 +21,16 @@ from typing import NamedTuple
 
 
 class GopRef(NamedTuple):
-    """Lightweight, picklable reference to GOP data in shared memory.
+    """Lightweight reference to GOP data in shared memory for DataLoader IPC.
 
-    Designed to be passed through DataLoader IPC queues (tens of bytes)
-    instead of the actual serialized GOP bundle (tens of KB).  The main process
-    calls :meth:`SharedGopStore.get_batch` to read the referenced shm blocks
-    as zero-copy numpy views.
+    Get a separate reference from :meth:`SharedGopStore.lookup` or
+    :meth:`SharedGopStore.put` for each delivery. Direct construction is
+    unsupported because it does not acquire a pin.
+
+    Multiprocessing queues transfer a pinned reference to the recipient. The
+    main process calls :meth:`SharedGopStore.get_batch` to open zero-copy numpy
+    views and release the pins. Standard :mod:`pickle` raises :exc:`pickle.PicklingError`
+    on a pinned reference. Unpinned references serialize as metadata.
 
     Attributes:
         shm_name: POSIX SharedMemory name for the data block.

@@ -4,12 +4,15 @@ Accelerated Computer Vision Lab (ACCV-Lab) is a systematic collection of package
 facilitate end-to-end efficient training in the ADAS domain, each package offering tools & best practices for 
 a specific aspect/task in this domain.
 
+[Project homepage 【CN】](https://developer.nvidia.cn/drive/accv-lab)
+
 ## Resources
 
 The following resources provide an overview of the project and its capabilities:
 
 | Type | Title | Date | Link |
 |------|-------|------|------|
+| 🎬 Video | ACCV-Lab: Optimizing Physical AI Training with High-Throughput On-Demand Video Decoding 【CN】 | 2026-10-28 | [Bilibili](https://www.bilibili.com/video/BV1L81szfEh1/) |
 | 📝 Blog | Accelerate Assisted Driving Training with NVIDIA ACCV-Lab Open-Source Toolkit 【CN】 | 2025-12-24 | [NVIDIA Tech Blog](https://developer.nvidia.cn/blog/accelerate-assisted-driving-training-with-nvidia-accv-lab-open-source-toolkit/) |
 | 🎬 Video | ADAS & Robotics - Overview of ACCV-Lab for Data Loading and Model Training Acceleration 【EN】 | 2025-11-19 | [Bilibili](https://www.bilibili.com/video/BV14yyEB3E5B/) |
 | 🎬 Video | Video Training for ADAS 【CN】 and DALI-Based Image Preprocessing Pipeline 【EN】 | 2025-06-12 | [Bilibili](https://www.bilibili.com/video/BV1LMMwzNEnF/) |

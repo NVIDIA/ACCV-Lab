@@ -1358,26 +1358,18 @@ store.cleanup()  # unlinks all /dev/shm blocks for this store
 Size the store for the peak number of distinct GOPs held by workers or waiting in the queue at once.
 Repeated references to the same GOP share one slot. When every slot is pinned, inserting a new GOP raises
 `BufferError`. Reading an unpinned reference after its block has been unlinked raises `FileNotFoundError`.
-
-**Sending one GOP to two consumers**
-
-Do not send the same `GopRef` instance twice. Its pin can be consumed only once, by the first
-successful `read()` or `get_batch()`. Get a separate pinned `GopRef` from `lookup()` or `put()`
-for each delivery, even for the same GOP. Do not construct a `GopRef` yourself.
-
-```python
-first_ref = store.put(video_path, gop_first_frame, gop_len, gop_data)
-second_ref = store.lookup(video_path, gop_first_frame)
-assert second_ref is not None
-
-queue_a.put(first_ref)
-queue_b.put(second_ref)
-```
+During a consumer pause, writers keep at most `min(capacity, 32)` retired named GOPs
+in addition to the occupied slots. Concurrent writers can each have one unpublished payload.
+Arrays held by the caller keep their existing mappings alive until released.
 
 **GopRef IPC Efficiency**
 
 Multiprocessing queues serialize the four fields of a {py:class}`~accvlab.on_demand_video_decoder.GopRef`
-(`shm_name`, `data_size`, `first_frame_id`, `gop_len`) and transfer its pin to the recipient.
+(`shm_name`, `data_size`, `first_frame_id`, `gop_len`) and reserve a pin for each delivery.
+The sender can enqueue the same unopened reference more than once. Dropping the sender's
+reference after enqueueing lets the queue feeder release it when serialization finishes.
+Keep the sending copy unopened while its sends are waiting for serialization.
+Each consumer passes its received reference to `read()` or `get_batch()`.
 
 Calling `pickle.dumps()` on a pinned reference raises `pickle.PicklingError`. To measure the queue
 payload, the sample uses the queue's `ForkingPickler` explicitly (215 bytes for its 4 KiB GOP).
@@ -1388,6 +1380,7 @@ from multiprocessing.reduction import ForkingPickler
 
 ref = store.put(video_path, gop_first_frame, gop_len, gop_data)
 payload = ForkingPickler.dumps(ref)
+del ref
 print(len(payload))
 view = store.read(ForkingPickler.loads(payload))
 ```
@@ -1407,6 +1400,14 @@ all requested views before releasing the pins. Pass the batch as received to
 `store.get_batch(refs)`: it returns one view per input in order, even when multiple
 references point to the same GOP. Those views share one mapping of the GOP data.
 The returned views keep their mappings alive through decoding. The store releases the lock before returning them.
+
+If a DataLoader iteration ends early, its result queue may discard prefetched batches.
+After shutting down that iterator and its workers, call `store.discard_pending()` before
+reusing a store dedicated to the abandoned work. This cancels every outstanding reference
+in the store, preserves cached GOP bytes and leaves existing NumPy views readable.
+The same operation recovers pins after a failed send once the queue has been discarded.
+When several loaders share a store, finish or abandon all their outstanding references first.
+With `persistent_workers=True`, dispose of the loader as well as the iterator before cancellation.
 
 **Running the Sample**
 

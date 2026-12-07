@@ -19,17 +19,22 @@ These tests exercise the pure-Python shared memory layer.
 No GPU, CUDA, or video files required -- runs on any Linux machine.
 """
 
+import errno
 import glob
 import multiprocessing
 import os
 import pickle
+import secrets
 import sys
+import threading
 from multiprocessing.reduction import ForkingPickler
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
 from accvlab.on_demand_video_decoder import GopRef, SharedGopStore
+from accvlab.on_demand_video_decoder._internal import shared_gop_store
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -57,10 +62,10 @@ _BASE_STORE_ID = 9000
 
 
 @pytest.fixture
-def store_id(request):
+def store_id():
     """Provide a unique store_id per test and clean up afterwards."""
-    # Use test index as offset to avoid collisions between parallel tests.
-    sid = _BASE_STORE_ID + hash(request.node.name) % 500
+    # Give parallel test processes independent shared-memory names.
+    sid = (1 << 31) + secrets.randbelow(1 << 28)
     yield sid
     # Best-effort cleanup: remove any leftover shm files.
     for path in _shm_files_for_store(sid):
@@ -259,6 +264,89 @@ class TestPutDoubleCheck:
         np.testing.assert_array_equal(short_view, gop_old)
         np.testing.assert_array_equal(long_view, gop_new)
 
+    def test_numpy_frame_range_matches_fresh_reader(self, store):
+        peer = SharedGopStore.attach(store.capacity, store.store_id)
+        try:
+            data = np.array([11], dtype=np.uint8)
+            first = store.put("clip", np.uint8(240), np.uint8(30), data, pin=False)
+            store.put("clip", 245, 10, np.array([22], dtype=np.uint8), pin=False)
+            for reader in (store, peer):
+                ref = reader.lookup("clip", 248, pin=False)
+                assert ref == first
+                np.testing.assert_array_equal(reader.read(ref), data)
+        finally:
+            peer.close()
+
+    def test_int32_range_end_matches_fresh_reader(self, store):
+        first = np.int32(2**31 - 8)
+        data = np.array([31], dtype=np.uint8)
+        ref = store.put("clip", first, np.int32(30), data, pin=False)
+        peer = SharedGopStore.attach(store.capacity, store.store_id)
+        try:
+            for reader in (store, peer):
+                assert reader.lookup("clip", int(first) + 5, pin=False) == ref
+                assert reader.lookup("clip", int(first) + 29, pin=False) == ref
+                assert reader.lookup("clip", int(first) + 30, pin=False) is None
+        finally:
+            peer.close()
+
+    def test_dense_lookup_limits_python_interval_checks(self, store_id, monkeypatch):
+        class CountedSlots(list):
+            visited = 0
+
+            def __iter__(self):
+                for value in super().__iter__():
+                    self.visited += 1
+                    yield value
+
+        store = SharedGopStore.create(256, store_id)
+        data = np.array([41], dtype=np.uint8)
+        try:
+            for i in range(256):
+                last = store.put("dense", i * 2, 3, data, pin=False)
+            assert store.lookup("dense", 511, pin=False) == last
+            key = shared_gop_store._hash_video_path("dense")
+            slots = CountedSlots(store._video_slots(key))
+            with monkeypatch.context() as ctx:
+                ctx.setattr(store, "_video_slots", lambda k: slots)
+                assert store.lookup("dense", 511, pin=False) == last
+                assert store.lookup("dense", 510, pin=False).first_frame_id == 508
+                assert store.lookup("dense", 513, pin=False) is None
+                assert slots.visited < len(slots)
+            peer = SharedGopStore.attach(store.capacity, store_id)
+            try:
+                new = peer.put("dense", 511, 1, data, pin=False)
+                assert store.lookup("dense", 511, pin=False) == new
+                assert store.lookup("dense", 1, pin=False) is None
+                assert store.lookup("dense", 512, pin=False) == last
+            finally:
+                peer.close()
+        finally:
+            store.cleanup()
+
+    def test_peer_sees_insertion_into_lower_overlapping_slot(self, store_id, monkeypatch):
+        # Three different hashes collide in the version bucket of a small store.
+        hashes = {"a": 1, "b": 65, "c": 129}
+        monkeypatch.setattr(shared_gop_store, "_hash_video_path", lambda path: np.uint64(hashes[path]))
+        owner = SharedGopStore.create(3, store_id)
+        peer = SharedGopStore.attach(3, owner.store_id)
+        data = np.arange(6, dtype=np.uint8)
+        try:
+            owner.put("b", 0, 30, data, pin=False)
+            hi = owner.put("a", 0, 30, data, pin=False)
+            owner.put("c", 30, 30, data, pin=False)
+            assert peer.lookup("a", 12, pin=False) == hi
+            low = owner.put("a", 10, 10, data[::-1], pin=False)
+            assert peer.lookup("a", 12, pin=False) == low
+            assert peer.lookup("b", 1, pin=False) is None
+            assert peer.lookup("a", 22, pin=False) == hi
+            assert peer.lookup("c", 30, pin=False) is not None
+            assert peer.put("a", 10, 10, data, pin=False) == low
+            np.testing.assert_array_equal(peer.read(low), data[::-1])
+        finally:
+            peer.close()
+            owner.cleanup()
+
 
 # ---------------------------------------------------------------------------
 # LRU eviction
@@ -267,6 +355,41 @@ class TestPutDoubleCheck:
 
 class TestLRUEviction:
     """Capacity full -> oldest entry evicted."""
+
+    @pytest.mark.parametrize("no_space", [False, True], ids=["count-writes", "enospc"])
+    def test_all_pinned_rejects_before_staging(self, store, monkeypatch, no_space):
+        data = np.array([9], dtype=np.uint8)
+        keep = [store.put("clip", i, 1, data) for i in range(store.capacity)]
+        staging_writes = []
+        write = os.write
+
+        def write_payload(fd, buf):
+            if os.readlink(f"/proc/self/fd/{fd}").startswith(f"/dev/shm/gsp_{store.store_id}_"):
+                if no_space:
+                    raise OSError(errno.ENOSPC, "injected staging failure")
+                staging_writes.append(len(buf))
+            return write(fd, buf)
+
+        monkeypatch.setattr(os, "write", write_payload)
+        assert store.put("clip", 0, 1, data) == keep[0]
+        with pytest.raises(BufferError, match="all slots"):
+            store.put("overflow", 0, 1, np.empty(4 * 1024**2, dtype=np.uint8))
+        assert sum(staging_writes) == 0
+        assert all(a.tolist() == [9] for a in store.get_batch(keep))
+
+    def test_undrained_writer_bounds_retired_payloads(self, store_id):
+        store = SharedGopStore.create(2, store_id)
+        data = np.array([17], dtype=np.uint8)
+        try:
+            held = store.put("held", 0, 1, data)
+            view = store.read(store.put("mapped", 0, 1, data))
+            for i in range(64):
+                latest = store.put("next", i, 1, data, pin=False)
+                assert len(glob.glob(f"/dev/shm/gs_{store_id}_*")) <= 2 * store.capacity
+            assert all(a.tolist() == [17] for a in store.get_batch([held, latest]))
+            np.testing.assert_array_equal(view, data)
+        finally:
+            store.cleanup()
 
     def test_eviction_when_full(self, store_id):
         """Fill capacity=4, then insert a 5th -> oldest evicted."""
@@ -306,6 +429,33 @@ class TestLRUEviction:
 
             assert store.lookup("/v0.mp4", 15) is not None, "v0 was touched, should survive"
             assert store.lookup("/v1.mp4", 15) is None, "v1 should be evicted"
+        finally:
+            store.cleanup()
+
+    @pytest.mark.parametrize("partial", [True, False])
+    def test_retirement_write_failure_keeps_original_entry(self, store_id, monkeypatch, partial):
+        store = SharedGopStore.create(1, store_id)
+        data = np.arange(8, dtype=np.uint8)
+        write = os.write
+        try:
+            old = store.put("x", 0, 8, data, pin=False)
+
+            def faulty_write(fd, buf):
+                if fd != store._lock_fd:
+                    return write(fd, buf)
+                if partial:
+                    return write(fd, buf[:2])
+                raise OSError("injected no space")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "write", faulty_write)
+                with pytest.raises(OSError):
+                    store.put("other", 8, 8, data[::-1])
+            assert os.fstat(store._lock_fd).st_size == 0
+            assert store.lookup("x", 2, pin=False) == old
+            assert store.lookup("other", 9, pin=False) is None
+            np.testing.assert_array_equal(store.read(old), data)
+            assert glob.glob(f"/dev/shm/gs_{store_id}_*") == [f"/dev/shm/{old.shm_name}"]
         finally:
             store.cleanup()
 
@@ -355,6 +505,32 @@ class TestGetBatch:
         result = store.get_batch([])
         assert result == []
 
+    def test_live_views_of_one_gop_bound_file_descriptors(self, store):
+        ref = store.put("same", 0, 1, np.array([19], dtype=np.uint8), pin=False)
+        views = [store.read(ref) for _ in range(128)]
+        paths = glob.glob("/proc/self/fd/*")
+        payload = f"/dev/shm/{ref.shm_name}"
+        assert sum(os.path.realpath(p) == payload for p in paths) <= 2
+        assert all(a.tolist() == [19] for a in views)
+
+    def test_eviction_unlinks_name_but_not_exported_view(self, store_id):
+        store = SharedGopStore.create(1, store_id)
+        peer = SharedGopStore.attach(1, store.store_id)
+        data = np.arange(48, dtype=np.uint8)[::3]
+        try:
+            first = store.put("clip", 0, 1, data, pin=False)
+            view = peer.read(first)
+            second = store.put("clip", 2, 1, data[::-1])
+            previous, current = store.get_batch([first, second])
+            np.testing.assert_array_equal(previous, data)
+            np.testing.assert_array_equal(current, data[::-1])
+            with pytest.raises(FileNotFoundError):
+                peer.read(first)
+            np.testing.assert_array_equal(view, data)
+        finally:
+            peer.close()
+            store.cleanup()
+
 
 # ---------------------------------------------------------------------------
 # Reads after eviction
@@ -402,6 +578,104 @@ class TestCapacityTooSmall:
 
 
 class TestPinnedBatch:
+    @pytest.mark.parametrize("failure", ["broken_pipe", "partial_pickle"])
+    def test_discard_after_failed_send_restores_capacity(self, store_id, failure):
+        owner = SharedGopStore.create(1, store_id)
+        try:
+            data = np.array([37], dtype=np.uint8)
+            ref = owner.put("failed", 0, 1, data)
+            if failure == "broken_pipe":
+                receiver, sender = multiprocessing.Pipe(duplex=False)
+                receiver.close()
+                try:
+                    with pytest.raises(BrokenPipeError):
+                        sender.send(ref)
+                finally:
+                    sender.close()
+            else:
+                queue = multiprocessing.get_context("spawn").SimpleQueue()
+                try:
+                    with pytest.raises(TypeError):
+                        queue.put((ref, threading.Lock()))
+                finally:
+                    queue.close()
+            np.testing.assert_array_equal(owner.read(ref), data)
+            owner.discard_pending()
+            np.testing.assert_array_equal(owner.read(owner.put("next", 0, 1, data)), data)
+        finally:
+            owner.cleanup()
+
+    def test_pending_send_survives_concurrent_worker_close(self, store_id, monkeypatch):
+        owner = SharedGopStore.create(1, store_id)
+        worker = SharedGopStore.attach(1, store_id)
+        entered, resume = threading.Event(), threading.Event()
+        adjust = worker._adjust_pin
+        queue = multiprocessing.get_context("spawn").Queue()
+
+        def wait_for_close(*args):
+            entered.set()
+            assert resume.wait(10)
+            return adjust(*args)
+
+        try:
+            ref = worker.put("queued", 0, 1, np.array([7], dtype=np.uint8))
+            monkeypatch.setattr(worker, "_adjust_pin", wait_for_close)
+            queue.put(ref)
+            assert entered.wait(10)
+            worker.close()
+            resume.set()
+            assert owner.read(queue.get(timeout=10)).tolist() == [7]
+        finally:
+            resume.set()
+            queue.close()
+            queue.join_thread()
+            worker.close()
+            owner.cleanup()
+
+    def test_discard_pending_keeps_cache_and_isolates_late_references(self, store_id):
+        owner = SharedGopStore.create(1, store_id)
+        peer = SharedGopStore.attach(1, store_id)
+        try:
+            data = _make_gop_data(32)
+            old = peer.put("old", 0, 1, data)
+            view = owner.read(peer.lookup("old", 0))
+            with pytest.raises(RuntimeError, match="creator"):
+                peer.discard_pending()
+            owner.discard_pending()
+            owner.discard_pending()
+            new = peer.lookup("old", 0)
+            assert new.shm_name != old.shm_name
+            with pytest.raises(FileNotFoundError):
+                owner.read(old)
+            del old
+            with pytest.raises(BufferError):
+                owner.put("new", 0, 1, data)
+            np.testing.assert_array_equal(owner.read(new), data)
+            owner.put("new", 0, 1, data)
+            np.testing.assert_array_equal(view, data)
+        finally:
+            peer.close()
+            owner.cleanup()
+
+    def test_interrupted_cancellation_leaves_slot_reusable(self, store_id, monkeypatch):
+        store = SharedGopStore.create(1, store_id)
+        data = np.array([31], dtype=np.uint8)
+        try:
+            abandoned = store.put("old", 0, 1, data)
+            with monkeypatch.context() as ctx:
+
+                def interrupt(*args):
+                    raise RuntimeError("interrupted before rename")
+
+                ctx.setattr(os, "rename", interrupt)
+                with pytest.raises(RuntimeError, match="interrupted"):
+                    store.discard_pending()
+            new = store.put("new", 0, 1, data)
+            del abandoned
+            np.testing.assert_array_equal(store.read(new), data)
+        finally:
+            store.cleanup()
+
     def test_manual_pickle_preserves_pin_until_read(self, store_id):
         store = SharedGopStore.create(1, store_id)
         try:
@@ -590,7 +864,7 @@ class TestStoreIsolation:
 
 
 # ---------------------------------------------------------------------------
-# Cross-process test (spawn mode)
+# Cross-process tests
 # ---------------------------------------------------------------------------
 
 
@@ -607,6 +881,41 @@ def _worker_fn(store_id, capacity, video_path, first_frame_id, gop_len, data_byt
         }
     )
     store.close()
+
+
+class _PrefetchDataset:
+    def __init__(self, store_id):
+        self.store_id = store_id
+        self.store = None
+
+    def __len__(self):
+        return 8
+
+    def __getitem__(self, index):
+        if self.store is None:
+            self.store = SharedGopStore.attach(2, self.store_id)
+        return self.store.put("prefetch", index, 1, np.array([index], dtype=np.uint8))
+
+
+def _identity(batch):
+    return batch
+
+
+def _queue_twice(store_id, queue, enqueued):
+    worker = SharedGopStore.attach(1, store_id)
+    try:
+        ref = worker.put("twice", 0, 1, np.array([23], dtype=np.uint8))
+        queue.put(ref)
+        # Keep the feeder blocked until the consumer has processed the first ref.
+        queue.put(bytes(2 * 1024**2))
+        queue.put(ref)
+        del ref
+        queue.put(None)
+        enqueued.set()
+        queue.close()
+        queue.join_thread()
+    finally:
+        worker.close()
 
 
 def _queue_wrist_gop(store_id, data, queue, issue_via):
@@ -633,8 +942,98 @@ def _use_forked_ref(store_id, refs, action, queue):
     refs.clear()  # Drop the child's copy while the parent still holds its reference.
 
 
+def _publish_same_gop(store_id, halfway, resume, queue, value):
+    store = SharedGopStore.attach(2, store_id)
+    write = os.write
+
+    def write_half(fd, buf):
+        if len(buf) == 256 * 1024 and os.readlink(f"/proc/self/fd/{fd}").startswith(
+            f"/dev/shm/gsp_{store_id}_"
+        ):
+            written = write(fd, buf[: len(buf) // 2])
+            halfway.wait(30)
+            assert resume.wait(30)
+            return written
+        return write(fd, buf)
+
+    try:
+        payload = np.full(256 * 1024, value, dtype=np.uint8)
+        with patch.object(os, "write", write_half):
+            queue.put(store.put("clip", 0, 30, payload))
+    finally:
+        store.close()
+
+
+def _exit_after_shared_row_is_published(store_id):
+    writer = SharedGopStore.attach(1, store_id)
+
+    def interrupt_local_index_update(*args):
+        os._exit(23)
+
+    writer._publish_index = interrupt_local_index_update
+    writer.put("new", 0, 1, np.array([22], dtype=np.uint8), pin=False)
+
+
 class TestCrossProcess:
     """Verify SharedGopStore works across processes."""
+
+    @pytest.mark.parametrize("method", ["fork", "spawn"])
+    @pytest.mark.parametrize("persistent", [False, True], ids=["ordinary", "persistent"])
+    def test_abandoned_dataloader_reuses_all_slots(self, store_id, method, persistent):
+        loader_type = pytest.importorskip("torch.utils.data").DataLoader
+        owner = SharedGopStore.create(2, store_id)
+        try:
+            loader = loader_type(
+                _PrefetchDataset(store_id),
+                num_workers=1,
+                prefetch_factor=1,
+                persistent_workers=persistent,
+                multiprocessing_context=method,
+                collate_fn=_identity,
+            )
+            iterator = iter(loader)
+            assert owner.get_batch(next(iterator))[0].tolist() == [0]
+            # Wait for the unread batch to enter the result pipe before abandoning it.
+            assert iterator._data_queue._reader.poll(30)
+            del iterator, loader
+            owner.discard_pending()
+            refs = [owner.put("next", i, 1, np.array([i], dtype=np.uint8)) for i in range(2)]
+            assert [a.tolist() for a in owner.get_batch(refs)] == [[0], [1]]
+        finally:
+            owner.cleanup()
+
+    @pytest.mark.parametrize("method", ["fork", "spawn"])
+    def test_backpressured_duplicate_queue_delivery(self, store_id, method):
+        owner = SharedGopStore.create(1, store_id)
+        ctx = multiprocessing.get_context(method)
+        queue, enqueued = ctx.Queue(), ctx.Event()
+        child = ctx.Process(target=_queue_twice, args=(store_id, queue, enqueued))
+        try:
+            child.start()
+            assert enqueued.wait(30)
+            assert owner.read(queue.get(timeout=10)).tolist() == [23]
+            other_data = np.array([47], dtype=np.uint8)
+            try:
+                owner.read(owner.put("other", 0, 1, other_data))
+                replaced = True
+            except BufferError:
+                replaced = False
+            assert len(queue.get(timeout=10)) == 2 * 1024**2
+            second = queue.get(timeout=10)
+            if second is not None:
+                assert owner.read(second).tolist() == [23]
+                assert queue.get(timeout=10) is None
+            child.join(timeout=30)
+            assert child.exitcode == 0
+            assert second is not None, "two completed Queue.put calls delivered only one reference"
+            assert not replaced
+            np.testing.assert_array_equal(owner.read(owner.put("other", 0, 1, other_data)), other_data)
+        finally:
+            if child.is_alive():
+                child.terminate()
+                child.join()
+            queue.close()
+            owner.cleanup()
 
     @pytest.mark.parametrize("action", ["discard", "read", "forward"])
     @pytest.mark.parametrize("received", [False, True], ids=["issued", "received"])
@@ -743,6 +1142,69 @@ class TestCrossProcess:
         finally:
             store.cleanup()
 
+    @pytest.mark.parametrize("method", ["spawn", "fork"])
+    def test_concurrent_publication_of_one_key(self, store_id, method):
+        ctx = multiprocessing.get_context(method)
+        halfway, resume, queue = ctx.Barrier(5), ctx.Event(), ctx.SimpleQueue()
+        store = SharedGopStore.create(2, store_id)
+        children = [
+            ctx.Process(target=_publish_same_gop, args=(store_id, halfway, resume, queue, value))
+            for value in range(1, 5)
+        ]
+        try:
+            for child in children:
+                child.start()
+            halfway.wait(30)
+            assert store.lookup("clip", 0, pin=False) is None
+            assert (
+                sorted(os.path.getsize(path) for path in glob.glob(f"/dev/shm/gsp_{store_id}_*"))
+                == [128 * 1024] * 4
+            )
+            resume.set()
+            for child in children:
+                child.join(45)
+                assert child.exitcode == 0
+            refs = [queue.get() for _ in children]
+            assert len({str(ref.shm_name) for ref in refs}) == 1
+            assert int(store._entries["pins"].sum()) == 4
+            views = store.get_batch(refs)
+            value = views[0][0]
+            assert 1 <= value <= 4
+            assert all(np.all(v == value) for v in views)
+            assert int(store._entries["pins"].sum()) == 0
+        finally:
+            resume.set()
+            for child in children:
+                if child.is_alive():
+                    child.terminate()
+                    child.join(5)
+            queue.close()
+            store.cleanup()
+
+    @pytest.mark.parametrize("method", ["spawn", "fork"])
+    def test_cached_reader_after_writer_exits_during_replacement(self, store_id, method):
+        store = SharedGopStore.create(1, store_id)
+        ctx = multiprocessing.get_context(method)
+        writer = ctx.Process(target=_exit_after_shared_row_is_published, args=(store_id,))
+        try:
+            old = store.put("old", 0, 1, np.array([11], dtype=np.uint8), pin=False)
+            # Cache both a hit and a miss in the reader before the writer reuses this slot.
+            assert store.lookup("old", 0, pin=False) == old
+            assert store.lookup("new", 0, pin=False) is None
+            writer.start()
+            writer.join(30)
+            assert writer.exitcode == 23
+
+            assert store.lookup("old", 0, pin=False) is None
+            new = store.lookup("new", 0)
+            assert new is not None
+            np.testing.assert_array_equal(store.read(new), [22])
+        finally:
+            if writer.is_alive():
+                writer.terminate()
+                writer.join()
+            store.cleanup()
+
 
 # ---------------------------------------------------------------------------
 # Statistics
@@ -790,7 +1252,19 @@ class TestStats:
 
 
 class TestFactoryEnforcement:
-    """Direct __init__ calls must raise; only create()/attach() are valid."""
+    """Only create() and attach() may construct stores."""
+
+    def test_numpy_capacity_create_and_attach(self, store_id):
+        store = SharedGopStore.create(np.int64(128), store_id)
+        try:
+            peer = SharedGopStore.attach(np.int64(128), store_id)
+            try:
+                ref = peer.put("capacity", 0, 1, np.array([2], dtype=np.uint8))
+                assert store.read(ref).tolist() == [2]
+            finally:
+                peer.close()
+        finally:
+            store.cleanup()
 
     def test_direct_construction_raises(self, store_id):
         """SharedGopStore(...) without the private key must raise RuntimeError."""

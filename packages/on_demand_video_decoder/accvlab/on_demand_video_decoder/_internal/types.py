@@ -23,11 +23,8 @@ from typing import NamedTuple
 class GopRef(NamedTuple):
     """Lightweight reference to GOP data in shared memory for DataLoader IPC.
 
-    Get a separate reference from :meth:`SharedGopStore.lookup` or
-    :meth:`SharedGopStore.put` for each delivery. Direct construction is
-    unsupported because it does not acquire a pin.
-
-    Multiprocessing queues transfer a pinned reference to the recipient. The
+    Each delivery of a pinned reference through a multiprocessing queue owns a pin.
+    The sender's reference pins the GOP until opened or dropped. The
     main process calls :meth:`SharedGopStore.get_batch` to open zero-copy numpy
     views and release the pins. Standard :mod:`pickle` raises :exc:`pickle.PicklingError`
     on a pinned reference. Unpinned references serialize as metadata.

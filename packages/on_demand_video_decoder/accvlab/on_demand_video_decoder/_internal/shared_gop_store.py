@@ -44,13 +44,18 @@ Usage::
 """
 
 import fcntl
-import glob as glob_mod
 import hashlib
+import mmap
+import operator
 import os
+import tempfile
 import threading
 import time
+import weakref
+from bisect import bisect_left
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from functools import lru_cache
 from multiprocessing import shared_memory
 from multiprocessing.reduction import ForkingPickler
 from multiprocessing.util import ForkAwareThreadLock
@@ -93,10 +98,9 @@ _CREATION_KEY = object()
 
 
 def _reset_process_state():
-    # A raw fork can inherit a pin lock held by a thread that only exists in the parent.
-    global _PROCESS_PID, _PIN_STATES, _HELD_LOCKS
+    # A raw fork inherits the parent thread's bookkeeping but not ownership of its pins.
+    global _PROCESS_PID, _HELD_LOCKS
     _PROCESS_PID = os.getpid()
-    _PIN_STATES = threading.Lock()
     _HELD_LOCKS = threading.local()
 
 
@@ -104,6 +108,7 @@ _reset_process_state()
 os.register_at_fork(after_in_child=_reset_process_state)
 
 
+@lru_cache(maxsize=4096)
 def _hash_video_path(video_path: str) -> np.uint64:
     """Deterministic uint64 hash for a video path string.
 
@@ -114,6 +119,10 @@ def _hash_video_path(video_path: str) -> np.uint64:
     """
     digest = hashlib.md5(video_path.encode()).digest()[:8]
     return np.uint64(int.from_bytes(digest, 'little'))
+
+
+class _ClosedStoreError(RuntimeError):
+    pass
 
 
 class _PinnedName(str):
@@ -140,16 +149,10 @@ class _PinnedName(str):
         raise PicklingError("Cannot pickle a pinned GopRef. Send it through a multiprocessing queue.")
 
     def _reduce_for_ipc(self):
-        # Only the owner can transfer its pin. Each additional or fork-inherited
-        # delivery needs a new pin of its own.
-        with _PIN_STATES:
-            if self._state == "opened":
-                return str, (str(self),)
-            transfer_pin = self._owns_pending_pin()
-            if transfer_pin:
-                self._state = "sent"
-        if not transfer_pin:
-            self._adjust_pin(1)
+        # Queue.put can return before its feeder serializes this object. Keep
+        # the sender's pin until every queued alias has released the object.
+        if self._state == "opened" or not self._adjust_pin(1):
+            return str, (str(self),)
         return type(self), (str(self),), {"_location": self._location}
 
     def __del__(self):
@@ -157,13 +160,15 @@ class _PinnedName(str):
         if hasattr(self, "_location") and self._owns_pending_pin():
             self._adjust_pin(-1)
 
-    def _adjust_pin(self, change: int) -> None:
+    def _adjust_pin(self, change: int) -> bool:
         capacity, store_id, slot = self._location
         # A fork-inherited file descriptor shares the parent's flock.
         store = self._issuer if self._owner_pid == _PROCESS_PID else None
         if store is not None and store._lock_fd is not None:
-            store._adjust_pin(self, slot, change)
-            return
+            try:
+                return store._adjust_pin(self, slot, change)
+            except _ClosedStoreError:
+                pass  # The worker closed its handle while this queued reference was waiting.
         try:
             if os.stat(f"/dev/shm/gs_meta_{store_id}").st_size != capacity * ENTRY_DTYPE.itemsize:
                 raise FileNotFoundError(str(self))
@@ -171,9 +176,9 @@ class _PinnedName(str):
         except FileNotFoundError:
             if change > 0:
                 raise
-            return
+            return False
         try:
-            store._adjust_pin(self, slot, change)
+            return store._adjust_pin(self, slot, change)
         finally:
             store.close()
 
@@ -192,6 +197,7 @@ class SharedGopStore:
     pin, including references held by workers and queued batches. A new GOP
     raises ``BufferError`` when all slots are pinned. After the main process
     opens the batch, its views remain readable for the duration of decoding.
+    Writers can reclaim a retired, unpinned GOP before the next batch opens.
 
     Note:
         Do not instantiate this class directly.
@@ -216,9 +222,14 @@ class SharedGopStore:
                 "Use SharedGopStore.create() (main process) or "
                 "SharedGopStore.attach() (workers) instead."
             )
+        capacity = operator.index(capacity)
+        if capacity <= 0:
+            raise ValueError("SharedGopStore capacity must be positive")
+        store_id = operator.index(store_id)
         self.capacity = capacity
         self.store_id = store_id
         self._is_creator = _create
+        self._pid = _PROCESS_PID
         self._cleaned_up = False
 
         # --- Metadata SharedMemory ---
@@ -226,6 +237,9 @@ class SharedGopStore:
         meta_size = capacity * ENTRY_DTYPE.itemsize
         if _create:
             _cleanup_stale_shm(meta_name)
+            # A crashed owner may not have journalled all payloads. Scan only at
+            # ownership boundaries, never on the per-batch path.
+            _purge_payloads(store_id, include_staging=True)
             self._meta_shm = shared_memory.SharedMemory(name=meta_name, create=True, size=meta_size)
             # Zero-initialize all entries (state=FREE)
             np.frombuffer(self._meta_shm.buf, dtype=np.uint8)[:] = 0
@@ -245,22 +259,32 @@ class SharedGopStore:
         if _create:
             with open(self._lock_path, 'w'):
                 pass
-        self._lock_fd = os.open(self._lock_path, os.O_RDWR)
+        # This inode also journals retired names for consumers and writers to reclaim.
+        self._lock_fd = os.open(self._lock_path, os.O_RDWR | os.O_APPEND)
         self._local_lock = ForkAwareThreadLock()
 
         # --- Monotonic tick counter in a tiny SharedMemory ---
         tick_name = f"gs_tick_{store_id}"
+        buckets = 1 << (max(64, min(capacity, 4096)) - 1).bit_length()
         if _create:
             _cleanup_stale_shm(tick_name)
-            self._tick_shm = shared_memory.SharedMemory(name=tick_name, create=True, size=8)
+            self._tick_shm = shared_memory.SharedMemory(name=tick_name, create=True, size=8 * (1 + buckets))
             # Keep delayed references distinct across successive stores with the same ID.
-            np.frombuffer(self._tick_shm.buf, dtype=np.int64)[:] = time.monotonic_ns()
+            np.frombuffer(self._tick_shm.buf, dtype=np.int64)[0] = time.monotonic_ns()
         else:
             self._tick_shm = shared_memory.SharedMemory(name=tick_name, create=False)
         self._tick_arr = np.ndarray(1, dtype=np.int64, buffer=self._tick_shm.buf)
-
-        # --- Per-process handle cache (not shared) ---
-        self._local_shm_handles = {}
+        self._versions = (
+            np.ndarray(buckets, dtype=np.uint64, buffer=self._tick_shm.buf, offset=8)
+            if self._tick_shm.size == 8 * (1 + buckets)
+            else None
+        )
+        self._bucket_mask = buckets - 1
+        self._by_video = {}
+        self._views = weakref.WeakValueDictionary()
+        self._max_retired = min(capacity, 32)
+        self._next_retirement_check = 0
+        self._min_record_size = len(f"{_SHM_PREFIX}_{store_id}_0_0\n")
 
         # --- Stats (per-process, not shared) ---
         self._hits = 0
@@ -301,17 +325,22 @@ class SharedGopStore:
         # also release a pin while this thread already holds the store's flock.
         held = getattr(_HELD_LOCKS, "store_ids", ())
         if self.store_id in held:
+            if self._lock_fd is None:
+                raise _ClosedStoreError("SharedGopStore is closed")
             yield
             return
         with self._local_lock:
+            fd = self._lock_fd
+            if fd is None:
+                raise _ClosedStoreError("SharedGopStore is closed")
             store_ids = (*held, self.store_id)
-            fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX)
             _HELD_LOCKS.store_ids = store_ids
             try:
                 yield
             finally:
                 _HELD_LOCKS.store_ids = held
-                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                fcntl.flock(fd, fcntl.LOCK_UN)
 
     def _next_tick(self) -> int:
         """Increment the shared tick counter while holding the store lock."""
@@ -325,26 +354,27 @@ class SharedGopStore:
     def lookup(self, video_path: str, frame_id: int, *, pin: bool = True) -> Optional[GopRef]:
         """Look up the GOP containing *frame_id*. Return ``None`` on a miss.
 
-        By default, a hit returns a pinned ``GopRef``. Do not send the same
-        instance twice. Its pin can be consumed only once, by the recipient's
-        first successful :meth:`read` or :meth:`get_batch` call.
-
-        For another delivery of the same GOP, call :meth:`lookup` again. On a
-        miss, use the reference returned by :meth:`put`. Do not construct a
-        ``GopRef`` yourself. Use ``pin=False`` for a cache-only probe.
+        By default the reference pins its GOP until opened or dropped. Sending an
+        unopened reference through a multiprocessing queue reserves a pin for
+        each delivery. Each recipient opens its reference with :meth:`get_batch`
+        or :meth:`read`.
+        Use ``pin=False`` for a cache-only probe.
         """
         vp_hash = _hash_video_path(video_path)
         with self._locked():
             rows = self._entries
-            hits = np.flatnonzero(
-                (rows['state'] == _STATE_USED)
-                & (rows['video_path_hash'] == vp_hash)
-                & (rows['first_frame_id'] <= frame_id)
-                & (frame_id < np.add(rows['first_frame_id'], rows['gop_len'], dtype=np.int64))
-            )
-            if hits.size:
-                rows['access_tick'][hits[0]] = self._next_tick()
-                ref = self._acquire_ref(int(hits[0]), pin)
+            slots = self._video_slots(vp_hash)
+            if len(slots) >= 128:
+                slot = self._dense_lookup(vp_hash, slots, frame_id)
+            else:
+                for slot, first, size in slots:
+                    if first <= frame_id < first + size:
+                        break
+                else:
+                    slot = None
+            if slot is not None:
+                rows['access_tick'][slot] = self._next_tick()
+                ref = self._acquire_ref(slot, pin)
                 self._hits += 1
                 return ref
             self._misses += 1
@@ -372,48 +402,156 @@ class SharedGopStore:
         Both a new insertion and a cache hit pin the returned reference by default.
         Raises ``BufferError`` if all slots have outstanding references.
         """
+        vp_hash = _hash_video_path(video_path)
         with self._locked():
-            # Skip allocation if an identical GOP — same video, same
-            # first_frame_id, same gop_len — is already in the table.
-            vp_hash = _hash_video_path(video_path)
-            for i in range(self.capacity):
-                e = self._entries[i]
-                if (
-                    e['state'] == _STATE_USED
-                    and e['video_path_hash'] == vp_hash
-                    and e['first_frame_id'] == first_frame_id
-                    and e['gop_len'] == gop_len
-                ):
-                    e['access_tick'] = self._next_tick()
-                    return self._acquire_ref(i, pin)
+            hit = self._exact_slot(vp_hash, first_frame_id, gop_len)
+            if hit is not None:
+                self._entries['access_tick'][hit] = self._next_tick()
+                return self._acquire_ref(hit, pin)
 
-            slot_idx = self._find_free_or_evict()
+            # Avoid staging a payload that cannot enter the pool. Other workers
+            # can acquire pins during the unlocked copy, so recheck at publication.
+            if self._entries['pins'].all() and self._entries['state'].all():
+                raise BufferError(f"SharedGopStore: all slots are pinned (capacity={self.capacity})")
 
-            # A fresh name keeps older references and cached handles bound to their own bytes,
-            # even when a GOP with the same starting frame is inserted again.
-            tick = self._next_tick()
-            shm_name = f"{_SHM_PREFIX}_{self.store_id}_{tick}_{first_frame_id}"
-            data_size = int(data.nbytes)
+        # Construct an unpublished payload without serializing every worker's memcpy
+        # behind the store lock. A consumer cannot see a partially written packet.
+        raw = memoryview(data)
+        raw = raw.cast('B') if raw.c_contiguous else memoryview(data.tobytes())
+        size = raw.nbytes
+        if not size:
+            raise ValueError("SharedGopStore: empty GOP payload")
+        fd, stage = tempfile.mkstemp(prefix=f"gsp_{self.store_id}_", dir="/dev/shm")
+        try:
+            try:
+                while raw:
+                    written = os.write(fd, raw)
+                    if not written:
+                        raise OSError("SharedGopStore: short tmpfs write")
+                    raw = raw[written:]
+            finally:
+                os.close(fd)
 
-            # A previous run with the same store ID may have left this name behind.
-            _cleanup_stale_shm(shm_name)
+            with self._locked():
+                hit = self._exact_slot(vp_hash, first_frame_id, gop_len)
+                if hit is not None:
+                    self._entries['access_tick'][hit] = self._next_tick()
+                    return self._acquire_ref(hit, pin)
+                slot = self._find_free_or_evict()
+                entry = self._entries[slot]
+                retired = bytes(entry['shm_name']) if entry['state'] == _STATE_USED else None
+                old_hash = int(entry['video_path_hash']) if retired is not None else None
+                tick = self._next_tick()
+                name = f"{_SHM_PREFIX}_{self.store_id}_{tick}_{first_frame_id}"
+                new = (vp_hash, first_frame_id, gop_len, size, _STATE_FREE, 0, 0, tick, name.encode())
+                # Prepare/validate the whole record before touching the published row.
+                record = np.array(new, dtype=ENTRY_DTYPE)
+                if retired is not None and tick >= self._next_retirement_check:
+                    # Each eviction advances the shared tick. Until this budget
+                    # expires all writers combined can retire at most this many names.
+                    pending = os.fstat(self._lock_fd).st_size // self._min_record_size
+                    if pending >= self._max_retired:
+                        self._unlink_orphans()
+                        pending = 0
+                    self._next_retirement_check = tick + self._max_retired - pending
+                os.replace(stage, f"/dev/shm/{name}")
+                stage = None
+                key = int(vp_hash)
+                previous_version = self._invalidate_index(key, old_hash)
+                if retired is not None:
+                    line = retired + b'\n'
+                    # Hide the old row before retiring its name or overwriting any field.
+                    entry['state'] = _STATE_FREE
+                    try:
+                        try:
+                            n = os.write(self._lock_fd, line)
+                        except OSError:
+                            entry['state'] = _STATE_USED
+                            raise
+                        if n != len(line):
+                            os.ftruncate(self._lock_fd, os.fstat(self._lock_fd).st_size - n)
+                            entry['state'] = _STATE_USED
+                            raise OSError("SharedGopStore: short retirement journal write")
+                    except BaseException:
+                        os.unlink(f"/dev/shm/{name}")
+                        raise
+                    self._evictions += 1
+                self._entries[slot] = record
+                entry['state'] = _STATE_USED  # Publish the complete row.
+                ref = self._acquire_ref(slot, pin)
+                self._publish_index(slot, key, ref.first_frame_id, ref.gop_len, previous_version)
+                self._puts += 1
+                return ref
+        finally:
+            if stage is not None:
+                os.unlink(stage)
 
-            shm = shared_memory.SharedMemory(name=shm_name, create=True, size=data_size)
-            shm.buf[:data_size] = data.tobytes()
-            shm.close()  # close handle; shm persists until unlink
+    def _dense_lookup(self, vp_hash, slots, frame_id):
+        # Keep ranges in slot order: the lowest matching slot wins on overlap.
+        key = int(vp_hash)
+        cached = self._by_video.get(key)
+        bounds = cached[2] if cached is not None else None
+        if bounds is None:
+            indices = np.fromiter((row[0] for row in slots), dtype=np.intp, count=len(slots))
+            starts = self._entries["first_frame_id"][indices]
+            ends = np.add(starts, self._entries["gop_len"][indices], dtype=np.int64)
+            bounds = (starts, ends)
+            if cached is not None:
+                self._by_video[key] = (cached[0], slots, bounds)
+        starts, ends = bounds
+        hits = (starts <= frame_id) & (frame_id < ends)
+        first = hits.argmax()
+        return slots[first][0] if hits[first] else None
 
-            # Write metadata entry
-            self._entries[slot_idx]['video_path_hash'] = vp_hash
-            self._entries[slot_idx]['first_frame_id'] = first_frame_id
-            self._entries[slot_idx]['gop_len'] = gop_len
-            self._entries[slot_idx]['data_size'] = data_size
-            self._entries[slot_idx]['access_tick'] = tick
-            self._entries[slot_idx]['shm_name'] = shm_name.encode()
-            self._entries[slot_idx]['pins'] = 0
-            self._entries[slot_idx]['state'] = _STATE_USED
+    def _exact_slot(self, vp_hash, first_frame_id, gop_len):
+        for slot, first, length in self._video_slots(vp_hash):
+            if first == first_frame_id and length == gop_len:
+                return slot
+        return None
 
-            self._puts += 1
-            return self._acquire_ref(slot_idx, pin)
+    def _video_slots(self, vp_hash):
+        # Always called under flock. An unrelated insertion need not invalidate this video.
+        key = int(vp_hash)
+        version = None if self._versions is None else int(self._versions[key & self._bucket_mask])
+        cached = self._by_video.get(key)
+        if version is not None and cached is not None and cached[0] == version:
+            return cached[1]
+        rows = self._entries
+        hits = np.flatnonzero((rows["state"] == _STATE_USED) & (rows["video_path_hash"] == vp_hash))
+        slots = list(
+            zip(hits.tolist(), rows["first_frame_id"][hits].tolist(), rows["gop_len"][hits].tolist())
+        )
+        if version is not None:
+            if len(self._by_video) >= 4096 and key not in self._by_video:
+                self._by_video.clear()
+            self._by_video[key] = (version, slots, None)
+        return slots
+
+    def _invalidate_index(self, key, old):
+        if self._versions is None:
+            return None
+        bucket = key & self._bucket_mask
+        if old is not None and (old & self._bucket_mask) != bucket:
+            other = old & self._bucket_mask
+            self._versions[other] = int(self._versions[other]) + 1
+        previous = int(self._versions[bucket])
+        self._versions[bucket] = previous + 1
+        return previous
+
+    def _publish_index(self, slot, key, first, length, previous):
+        if previous is None:
+            return
+        cached = self._by_video.get(key)
+        if cached is not None and cached[0] == previous:
+            # Preserve the original lowest-slot precedence for overlapping GOP ranges.
+            slots = cached[1]
+            pos = bisect_left(slots, (slot,))
+            interval = (slot, first, length)
+            if pos < len(slots) and slots[pos][0] == slot:
+                slots[pos] = interval
+            else:
+                slots.insert(pos, interval)
+            self._by_video[key] = (previous + 1, slots, None)
 
     # ------------------------------------------------------------------ #
     #  Main Process API
@@ -424,11 +562,23 @@ class SharedGopStore:
         return self.get_batch([ref])[0]
 
     def _open_view(self, ref: GopRef) -> np.ndarray:
-        shm_name = str(ref.shm_name)
-        if shm_name not in self._local_shm_handles:
-            self._local_shm_handles[shm_name] = shared_memory.SharedMemory(name=shm_name, create=False)
-        shm = self._local_shm_handles[shm_name]
-        return np.frombuffer(shm.buf[: ref.data_size], dtype=np.uint8)
+        # The ndarray owns the mmap. Unlinking a retired name cannot invalidate
+        # an exported view, and the last view frees its mapping without a handle cache.
+        name = str(ref.shm_name)
+        if not name.startswith(f"{_SHM_PREFIX}_{self.store_id}_") or '/' in name:
+            raise ValueError("SharedGopStore: invalid payload name")
+        fd = os.open(f"/dev/shm/{name}", os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            # Open the name on every call so an old, unlinked handle still fails.
+            key = (name, ref.data_size)
+            view = self._views.get(key)
+            if view is None:
+                mapping = mmap.mmap(fd, ref.data_size, access=mmap.ACCESS_WRITE)
+                view = np.frombuffer(mapping, dtype=np.uint8)
+                self._views[key] = view
+            return view
+        finally:
+            os.close(fd)
 
     def get_batch(self, refs: Sequence[GopRef]) -> List[np.ndarray]:
         """Return one zero-copy view per input reference, in order.
@@ -438,45 +588,51 @@ class SharedGopStore:
         """
         refs = tuple(refs)
         with self._locked():
-            arrays = [self._open_view(ref) for ref in refs]
+            unique, arrays = {}, []
+            for ref in refs:
+                key = (str(ref.shm_name), ref.data_size)
+                if key not in unique:
+                    unique[key] = self._open_view(ref)
+                arrays.append(unique[key].view())
             self._unlink_orphans()
-            with _PIN_STATES:
-                # Reusing one reference for several views consumes one pin. Separate
-                # worker lookups for the same GOP have equal fields but own one pin each.
-                names = (ref.shm_name for ref in refs)
-                pending = {
-                    id(name): name
-                    for name in names
-                    if isinstance(name, _PinnedName) and name._owns_pending_pin()
-                }
-                counts = Counter((name._location[2], str(name)) for name in pending.values())
-                pins = self._entries['pins']
-                for (slot, name), count in counts.items():
-                    if (
-                        slot >= self.capacity
-                        or self._entries['shm_name'][slot] != name.encode()
-                        or pins[slot] < count
-                    ):
-                        raise ValueError(f"Unbalanced GOP acknowledgement: {name}")
-                for (slot, _), count in counts.items():
-                    pins[slot] -= count
-                for name in pending.values():
-                    name._state = "opened"
-                    name._issuer = None
+            # Reusing one reference for several views consumes one pin. Separate
+            # worker lookups for the same GOP have equal fields but own one pin each.
+            names = (ref.shm_name for ref in refs)
+            pending = {
+                id(name): name for name in names if isinstance(name, _PinnedName) and name._owns_pending_pin()
+            }
+            counts = Counter((name._location[2], str(name)) for name in pending.values())
+            pins = self._entries['pins']
+            for (slot, name), count in counts.items():
+                if (
+                    slot >= self.capacity
+                    or self._entries['shm_name'][slot] != name.encode()
+                    or pins[slot] < count
+                ):
+                    raise ValueError(f"Unbalanced GOP acknowledgement: {name}")
+            for (slot, _), count in counts.items():
+                pins[slot] -= count
+            for name in pending.values():
+                name._state = "opened"
+                name._issuer = None
             return arrays
 
-    def _adjust_pin(self, name: str, slot: int, change: int) -> None:
+    def _adjust_pin(self, name: _PinnedName, slot: int, change: int) -> bool:
         """Account for a discarded reference or another delivery of an issued one."""
         with self._locked():
+            # A concurrent local read may have opened the ref before the feeder acquired the lock.
+            if change > 0 and name._state == "opened":
+                return False
             entry = self._entries[slot]
             if entry['state'] != _STATE_USED or entry['shm_name'] != name.encode():
                 if change > 0:
                     raise FileNotFoundError(name)
-                return
+                return False
             pins = int(entry['pins']) + change
             if not 0 <= pins <= _MAX_PINS:
                 raise OverflowError(f"Invalid SharedGopStore pin count for {name}: {pins}")
             entry['pins'] = pins
+            return True
 
     # ------------------------------------------------------------------ #
     #  Stats
@@ -509,57 +665,73 @@ class SharedGopStore:
 
     def _find_free_or_evict(self) -> int:
         """Find a free slot or evict the least recently used unpinned entry under flock."""
-        min_tick = np.iinfo(np.int64).max
-        min_idx = None
-        for i in range(self.capacity):
-            if self._entries[i]['state'] == _STATE_FREE:
-                return i
-            if not self._entries[i]['pins'] and self._entries[i]['access_tick'] < min_tick:
-                min_tick = int(self._entries[i]['access_tick'])
-                min_idx = i
-
-        if min_idx is None:
+        rows = self._entries
+        free = np.flatnonzero(rows['state'] == _STATE_FREE)
+        if free.size:
+            return int(free[0])
+        candidates = np.flatnonzero(rows['pins'] == 0)
+        if not candidates.size:
             raise BufferError(f"SharedGopStore: all slots are pinned (capacity={self.capacity})")
-        # Leave the block linked until the main process cleans up orphans.
-        self._entries[min_idx]['state'] = _STATE_FREE
-        self._evictions += 1
-        return min_idx
+        return int(candidates[rows['access_tick'][candidates].argmin()])
 
     def _unlink_orphans(self):
-        """Unlink shm blocks that were evicted but not yet cleaned up.
-
-        Called under flock by get_batch. Scans ``/dev/shm`` for
-        blocks belonging to this store that are no longer in the metadata
-        table.
-        """
-        # Active shm names from metadata table
-        active_names = set()
-        for i in range(self.capacity):
-            if self._entries[i]['state'] == _STATE_USED:
-                name = self._entries[i]['shm_name'].decode()
-                if name:
-                    active_names.add(name)
-
-        # Scan /dev/shm and unlink orphans
-        prefix = f"{_SHM_PREFIX}_{self.store_id}_"
-        for path in glob_mod.glob(f"/dev/shm/{prefix}*"):
-            name = os.path.basename(path)
-            if name not in active_names:
-                # Close our cached handle if any
-                if name in self._local_shm_handles:
-                    _force_close_shm(self._local_shm_handles[name])
-                    del self._local_shm_handles[name]
-                # Unlink the orphan
+        """Unlink journaled names and clear their records under the store lock."""
+        size = os.fstat(self._lock_fd).st_size
+        if not size:
+            return
+        offset, tail = 0, b''
+        while offset < size:
+            chunk = os.pread(self._lock_fd, min(65536, size - offset), offset)
+            if not chunk:
+                raise OSError("SharedGopStore: incomplete retirement journal")
+            offset += len(chunk)
+            names = (tail + chunk).split(b'\n')
+            tail = names.pop()
+            for name in names:
+                if not name.startswith(f"{_SHM_PREFIX}_{self.store_id}_".encode()) or b'/' in name:
+                    raise ValueError("SharedGopStore: invalid retired name")
                 try:
-                    shm = shared_memory.SharedMemory(name=name, create=False)
-                    shm.close()
-                    shm.unlink()
+                    os.unlink(b'/dev/shm/' + name)
                 except FileNotFoundError:
                     pass
+        if tail:
+            raise OSError("SharedGopStore: truncated retirement journal")
+        os.ftruncate(self._lock_fd, 0)
 
     # ------------------------------------------------------------------ #
     #  Lifecycle
     # ------------------------------------------------------------------ #
+
+    def discard_pending(self) -> None:
+        """Cancel all outstanding references after abandoning this store's queue.
+
+        Call from the creator after stopping the producers and disposing of the
+        queue and its iterator. This is a store-wide cancellation: every unread
+        reference must belong to work the caller has abandoned. The cached GOP
+        bytes and previously opened views remain available.
+        """
+        if not self._is_creator or self._pid != _PROCESS_PID or self._lock_fd is None:
+            raise RuntimeError("Only the open store's creator can discard pending references")
+        with self._locked():
+            rows = self._entries
+            for slot in np.flatnonzero((rows['state'] == _STATE_USED) & (rows['pins'] != 0)):
+                entry = rows[slot]
+                old = entry['shm_name'].decode()
+                new = f"{_SHM_PREFIX}_{self.store_id}_{self._next_tick()}_{entry['first_frame_id']}"
+                # Retire the old identity so a late destructor cannot unpin a new delivery.
+                self._invalidate_index(int(entry['video_path_hash']), None)
+                entry['state'] = _STATE_FREE
+                try:
+                    os.rename(f"/dev/shm/{old}", f"/dev/shm/{new}")
+                except FileNotFoundError:
+                    entry['pins'] = 0
+                    continue
+                except OSError:
+                    entry['state'] = _STATE_USED
+                    raise
+                entry['shm_name'] = new.encode()
+                entry['pins'] = 0
+                entry['state'] = _STATE_USED
 
     def cleanup(self) -> None:
         """Unlink **all** SharedMemory blocks and the lock file.
@@ -570,16 +742,7 @@ class SharedGopStore:
             return  # A new store may now own the same names.
         self.close()
 
-        # Glob-clean ALL shm blocks for this store (catches orphans)
-        prefix = f"{_SHM_PREFIX}_{self.store_id}_"
-        for path in glob_mod.glob(f"/dev/shm/{prefix}*"):
-            name = os.path.basename(path)
-            try:
-                shm = shared_memory.SharedMemory(name=name, create=False)
-                shm.close()
-                shm.unlink()
-            except FileNotFoundError:
-                pass
+        _purge_payloads(self.store_id, include_staging=self._is_creator)
 
         # Unlink meta and tick SharedMemory
         if self._is_creator:
@@ -602,16 +765,19 @@ class SharedGopStore:
 
         Call from worker processes before exit.
         """
-        lock_fd = self._lock_fd
-        if lock_fd is None:
+        if self._lock_fd is None:
             return
-        self._lock_fd = None
-        for shm in self._local_shm_handles.values():
-            _force_close_shm(shm)
-        self._local_shm_handles.clear()
-
-        _force_close_shm(self._meta_shm)
-        _force_close_shm(self._tick_shm)
+        # Wait for a queue feeder that is using these mappings. A fork-inherited
+        # file description shares its parent's flock and must not unlock it.
+        guard = self._locked() if self._pid == _PROCESS_PID else nullcontext()
+        try:
+            with guard:
+                lock_fd = self._lock_fd
+                self._lock_fd = None
+                _force_close_shm(self._meta_shm)
+                _force_close_shm(self._tick_shm)
+        except _ClosedStoreError:
+            return
         try:
             os.close(lock_fd)
         except OSError:
@@ -621,6 +787,19 @@ class SharedGopStore:
 # ---------------------------------------------------------------------------
 # Module-private helpers
 # ---------------------------------------------------------------------------
+
+
+def _purge_payloads(store_id, *, include_staging):
+    prefixes = (f"{_SHM_PREFIX}_{store_id}_",)
+    if include_staging:
+        prefixes += (f"gsp_{store_id}_",)
+    with os.scandir("/dev/shm") as directory:
+        for entry in directory:
+            if entry.name.startswith(prefixes):
+                try:
+                    os.unlink(entry.path)
+                except FileNotFoundError:
+                    pass
 
 
 def _force_close_shm(shm) -> None:

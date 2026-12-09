@@ -171,12 +171,11 @@ def SampleSharedGopStore():
     assert worker_b.exitcode == 0, f"Worker B failed with exit code {worker_b.exitcode}"
 
     # ── 4. Collect GopRef results ────────────────────────────────
-    refs_a = queue_a.get(timeout=5)
-    refs_b = queue_b.get(timeout=5)
-    all_refs = refs_a + refs_b
+    all_refs = queue_a.get(timeout=5)
+    all_refs.extend(queue_b.get(timeout=5))
 
     print(f"\n[Main] Received {len(all_refs)} GopRef references from workers")
-    # ForkingPickler.dumps transfers the pin. Restore the reference for get_batch below.
+    # Each IPC payload owns a pin. Restore it and drop the previous local reference.
     serialized_ref = ForkingPickler.dumps(all_refs[0])
     all_refs[0] = ForkingPickler.loads(serialized_ref)
     print(f"[Main] GopRef size: {len(serialized_ref)} bytes (vs ~4096 bytes of actual GOP data)")

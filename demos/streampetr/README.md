@@ -10,7 +10,7 @@ StreamPETR model and its full functionality, use the upstream repository.
 
 This README describes the differences from the original implementation. For explanations of the
 optimizations, environment setup, configuration selection and evaluation commands, see the
-[StreamPETR demo documentation](https://nvidia.github.io/ACCV-Lab/demo_docs/demos.html#streampetr).
+[StreamPETR demo documentation](https://nvidia.github.io/ACCV-Lab/demo_docs/streampetr/index.html).
 The online documentation follows ACCV-Lab's `main` branch. To read documentation matching a different
 checkout, build it locally using the [ACCV-Lab Quick Start](../../README.md#quick-start).
 

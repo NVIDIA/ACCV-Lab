@@ -78,6 +78,10 @@ Please refer to the following sections to get started:
     * [**Separation decode with PyTorch**](pytorch_integration_examples/dataloader_separation_decode)
     * [**Demuxer-free decode with PyTorch**](pytorch_integration_examples/dataloader_demuxer_free_decode)
 
+For an end-to-end application and performance comparisons, see the
+{doc}`Auto-labeling Demo <../../../demo_docs/auto_labeling/index>`, which uses GPU decoding and prefetching
+in a StreamPETR inference pipeline.
+
 ## Acknowledgements
 
 The ``accvlab.on_demand_video_decoder`` package builds upon and integrates with several key technologies:

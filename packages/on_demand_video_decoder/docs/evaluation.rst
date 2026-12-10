@@ -1,6 +1,12 @@
 Evaluation
 ==========
 
+.. seealso::
+
+   The :doc:`auto-labeling demo <../../../demo_docs/auto_labeling/index>` showcases GPU decoding and
+   prefetching in a StreamPETR inference pipeline. Its :ref:`auto-labeling-performance` section includes
+   a CPU JPEG comparison and pipeline ablations.
+
 
 Decoder Throughput Benchmark (nuScenes)
 ----------------------------------------

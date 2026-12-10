@@ -3,7 +3,7 @@ Overview
 
 .. note::
   For the selection of other available demos & where to find the implementation, please refer to the 
-  :doc:`demos <../../demos>` section.
+  :doc:`StreamPETR-based demos <../index>` page.
 
 The optimization of the StreamPETR model follows a similar approach as we used in the example for the
 ``batching-helpers`` package. Please refer to the corresponding

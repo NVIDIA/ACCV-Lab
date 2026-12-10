@@ -45,7 +45,7 @@ All Docker options, including mounts, must come before the image name.
 
     To use another location, update ``data_root`` in the configuration files. DALI uses this same root;
     its NuScenes version is set separately as ``data_loading_config.nuscenes_version``. See
-    :doc:`Running the Demos <../demos>` for data-preparation guidance.
+    :ref:`streampetr-running-demos` for data-preparation guidance.
 
 
 .. seealso::

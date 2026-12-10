@@ -26,15 +26,6 @@ their functionality and usage, as well as the API reference for each package and
 usage of the packages. Evaluation results are also provided for some of the packages (On-Demand Video Decoder, 
 Batching Helpers, Multi-Tensor Copier, DALI Pipeline Framework).
 
-The StreamPETR demos (see the [documentation](https://NVIDIA.github.io/ACCV-Lab/demo_docs/demos.html))
-show how to integrate Batching Helpers and the DALI Pipeline
-Framework into training code, and how to measure and profile performance with Optimization Testing Tools.
-The demo documentation includes tutorials, evaluation results and instructions for running the comparisons.
-See the [external materials notice](THIRD_PARTY_LICENSES.md#external-materials-streampetr-benchmark) before running the benchmark.
-
-The [auto-labeling demo](docs/demo_docs/auto_labeling/index.rst) reuses the StreamPETR model
-for inference from calibrated multi-camera videos, with GPU decoding, JSON labels and visualization.
-
 The contained packages are:
 - **On-Demand Video Decoder**: Designed for efficiently obtaining video frames from video files. Focused on 
   the ADAS training domain, implementing access patterns typical for training workloads to ensure high 
@@ -58,11 +49,34 @@ The contained packages are:
 For more details on the packages (including performance evaluation results), please see the documentation for 
 each package in the `CONTAINED PACKAGES` section of the documentation.
 
+Each namespace package can be installed independently of the other packages (see the
+[Installation Guide](docs/guides/INSTALLATION_GUIDE.md) for details).
+
 > **⚠️ Important**: If you are reading this in the `README.md` file (and not in the HTML documentation), 
 > please note that there is a full documentation available, containing this page, the guides, and additional 
 > content (e.g. API reference, examples with detailed explanations, ...). You can view the documentation 
 > online at [NVIDIA.github.io/ACCV-Lab](https://NVIDIA.github.io/ACCV-Lab), or build a local copy as outlined 
 > in the `Quick Start` section below.
+
+## Demos
+
+ACCV-Lab contains multiple [demos](https://NVIDIA.github.io/ACCV-Lab/demo_docs/demos.html), which demonstrate how to integrate
+ACCV-Lab into real-world use cases and what performance benefits can be achieved by doing so.
+
+### StreamPETR-based Demos
+
+The [StreamPETR-based demos](https://NVIDIA.github.io/ACCV-Lab/demo_docs/streampetr/index.html) show how to integrate Batching Helpers and
+the DALI Pipeline Framework into training code, and how to measure and profile performance with Optimization Testing Tools.
+The demo documentation includes tutorials for how to use & integrate the packages, evaluation results and instructions for running
+the comparisons. The evaluation results are also linked from the corresponding package documentation.
+
+See the [external materials notice](THIRD_PARTY_LICENSES.md#external-materials-streampetr-benchmark) before running the benchmark.
+
+### Auto-labeling Demo
+
+The [auto-labeling demo](https://NVIDIA.github.io/ACCV-Lab/demo_docs/auto_labeling/index.html) reuses the StreamPETR model
+for inference from calibrated multi-camera videos, showcasing On-Demand Video Decoder for GPU decoding and
+prefetching. It exports predictions as JSON annotations and provides visualization and performance comparisons.
 
 ## Quick Start
 
@@ -163,14 +177,6 @@ automatic documentation generation, and best practices for documenting namespace
 ### 🤝 [Contribution Guide](docs/guides/CONTRIBUTION_GUIDE.md)
 Guide for contributors on how to contribute to the project.
 
-
-## Namespace Packages
-
-The project includes several namespace packages, each providing specific functionality.
-Please see the `CONTAINED PACKAGES` section in the documentation for details on the packages.
-
-Each namespace package contains its own documentation, C++ extensions, etc. and can be installed independently
-(see the [Installation Guide](docs/guides/INSTALLATION_GUIDE.md) for details).
 
 ## Development
 

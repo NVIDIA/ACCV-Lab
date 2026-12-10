@@ -44,13 +44,21 @@ def transform_links(text: str) -> str:
 
     Adjust relative links to guides, demo pages, and third-party licenses for
     the copy's location, preserving section links in Third-Party Licenses.
-    Point the published StreamPETR demo link to the local Sphinx page.
+    Point published demo links to the local Sphinx pages.
     """
     text = text.replace("](docs/guides/", "](../guides/")
     text = text.replace("](docs/demo_docs/", "](../demo_docs/")
     text = text.replace(
-        "[documentation](https://NVIDIA.github.io/ACCV-Lab/demo_docs/demos.html)",
-        "[documentation](../demo_docs/demos.rst)",
+        "](https://NVIDIA.github.io/ACCV-Lab/demo_docs/demos.html)",
+        "](../demo_docs/demos.rst)",
+    )
+    text = text.replace(
+        "](https://NVIDIA.github.io/ACCV-Lab/demo_docs/streampetr/index.html)",
+        "](../demo_docs/streampetr/index.rst)",
+    )
+    text = text.replace(
+        "](https://NVIDIA.github.io/ACCV-Lab/demo_docs/auto_labeling/index.html)",
+        "](../demo_docs/auto_labeling/index.rst)",
     )
     text = text.replace("](THIRD_PARTY_LICENSES.md#", "](../third_party_licenses.md#")
     return text.replace("](THIRD_PARTY_LICENSES.md)", "](../third_party_licenses.md)")

@@ -5,10 +5,19 @@ This demo demonstrates how to use ACCV-Lab to accelerate an auto-labeling
 pipeline, with a concrete example based on
 `StreamPETR <https://arxiv.org/abs/2303.11926>`_.
 
+It showcases the
+:doc:`On-Demand Video Decoder <../../contained_package_docs_mirror/on_demand_video_decoder/docs/index>`
+for GPU decoding and prefetching.
+
 The example processes calibrated six-camera driving videos and exports object
 classes, 3D boxes, velocities and confidence scores as JSON in the LiDAR
 coordinate frame. With a trained checkpoint, these predictions provide initial
 annotations for review, correction and perception dataset preparation.
+
+.. important::
+    The auto-labeling demo implementation is under ``demos/auto_labeling/`` in the ACCV-Lab repository.
+    Start with ``inference.py`` for inference and ``visualize_results.py`` for visualization;
+    model configurations are in ``configs/``.
 
 Environment and Weights
 -----------------------

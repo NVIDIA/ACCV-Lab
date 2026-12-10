@@ -32,7 +32,8 @@ detailed guides on how to use this project (:doc:`Installation Guide <guides/INS
 Namespace Packages
 ------------------
 
-Please see the documentation of each namespace package for usage instructions (also listed below).
+Each package's documentation includes usage instructions, examples and, where available, performance
+evaluation results.
 
 .. The following defines the doctree header for the namespace packages section.
    You can edit it to change the caption of the namespace packages section, maxdepth etc.
@@ -81,7 +82,8 @@ Please see the documentation of each namespace package for usage instructions (a
 Demos
 -----
 
-There are demos available for the individual namespace packages. Those are:
+These demos show how to integrate ACCV-Lab packages into training and inference workflows and measure
+their performance. Evaluation results are also linked from the corresponding package documentation.
 
 .. toctree::
    :maxdepth: 4
